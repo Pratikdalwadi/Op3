@@ -1,0 +1,822 @@
+"""
+Smart Document Extractor - Interactive Edition with Clickable Regions
+A comprehensive document processing system with interactive bounding boxes
+
+New Features:
+- Click on extracted text to highlight the region on the image
+- Hover over image to see bounding box details
+- Interactive annotation layer with region highlighting
+"""
+
+import gradio as gr
+import os
+import time
+import json
+import io
+import traceback
+import re
+from typing import List, Dict, Optional, Callable, Tuple
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageFilter, ImageOps
+from pdf2image import convert_from_bytes
+from google import genai
+from google.genai import types
+import cv2
+import numpy as np
+import pytesseract
+
+# ============================================================================
+# UTILITY FUNCTIONS
+# ============================================================================
+
+def normalize_coord(coord: int, max_val: int) -> int:
+    """Normalize coordinate from 0-1000 scale to actual pixel value"""
+    return int((coord / 1000) * max_val)
+
+def crop_box(image: Image.Image, box: List[int]) -> Optional[Image.Image]:
+    """Crop a box from the image using normalized coordinates"""
+    try:
+        w, h = image.size
+        ymin = normalize_coord(box[0], h)
+        xmin = normalize_coord(box[1], w)
+        ymax = normalize_coord(box[2], h)
+        xmax = normalize_coord(box[3], w)
+
+        if xmax <= xmin or ymax <= ymin:
+            return None
+
+        xmin = max(0, min(xmin, w))
+        ymin = max(0, min(ymin, h))
+        xmax = max(0, min(xmax, w))
+        ymax = max(0, min(ymax, h))
+
+        return image.crop((xmin, ymin, xmax, ymax))
+    except Exception as e:
+        print(f"Crop error: {e}")
+        return None
+
+def safe_api_call(func: Callable, max_retries: int = 2, wait_func: Optional[Callable] = None) -> Optional[object]:
+    """Safe API call with retry logic and rate limiting"""
+    for attempt in range(max_retries):
+        try:
+            if wait_func:
+                wait_func()
+            return func()
+        except Exception as e:
+            error = str(e)
+            print(f"API call attempt {attempt + 1} failed: {error}")
+
+            if "429" in error or "quota" in error.lower() or "overloaded" in error.lower():
+                wait_time = 60 * (attempt + 1)
+                print(f"Rate limited or overloaded, waiting {wait_time}s...")
+                time.sleep(wait_time)
+            elif attempt == max_retries - 1:
+                print(f"Max retries reached, giving up: {error}")
+                return None
+            else:
+                time.sleep(5)
+    return None
+
+def preprocess_image_for_ocr(img: Image.Image) -> List[Image.Image]:
+    """Create multiple preprocessed versions of image for better OCR"""
+    versions = []
+
+    try:
+        versions.append(img)
+        gray = img.convert('L')
+        versions.append(gray)
+        enhancer = ImageEnhance.Contrast(gray)
+        high_contrast = enhancer.enhance(2.0)
+        versions.append(high_contrast)
+        very_high_contrast = enhancer.enhance(3.0)
+        versions.append(very_high_contrast)
+        sharpened = gray.filter(ImageFilter.SHARPEN)
+        versions.append(sharpened)
+        sharpened2 = gray.filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3))
+        versions.append(sharpened2)
+        brightness_enhancer = ImageEnhance.Brightness(gray)
+        brightened = brightness_enhancer.enhance(1.5)
+        versions.append(brightened)
+        darkened = brightness_enhancer.enhance(0.7)
+        versions.append(darkened)
+        inverted = ImageOps.invert(gray)
+        versions.append(inverted)
+        img_array = np.array(gray)
+        binary = cv2.adaptiveThreshold(
+            img_array, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY, 11, 2
+        )
+        versions.append(Image.fromarray(binary))
+        _, binary_otsu = cv2.threshold(
+            img_array, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+        versions.append(Image.fromarray(binary_otsu))
+
+    except Exception as e:
+        print(f"Preprocessing warning: {e}")
+        versions = [img]
+
+    return versions
+
+def extract_text_with_ocr(img: Image.Image, aggressive: bool = True) -> str:
+    """Extract text from image using OCR with multiple strategies"""
+    try:
+        w, h = img.size
+        if w < 5 or h < 5:
+            return ""
+
+        all_results = []
+
+        if w < 100 or h < 100:
+            scale_factor = max(2, 100 / min(w, h))
+            new_w = int(w * scale_factor)
+            new_h = int(h * scale_factor)
+            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+        image_versions = preprocess_image_for_ocr(img) if aggressive else [img]
+        psm_modes = [6, 7, 8, 13, 11, 4, 3, 12] if aggressive else [6, 7, 8]
+
+        for img_version in image_versions:
+            for psm in psm_modes:
+                try:
+                    config = f'--psm {psm} --oem 3 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,!?@#$%&*()-_=+[]{{}}|;:\"<>/\\ '
+                    text = pytesseract.image_to_string(img_version, config=config).strip()
+                    if text and len(text) > 0:
+                        all_results.append(text)
+                        if len(text) > 3 and not aggressive:
+                            break
+                except Exception:
+                    continue
+            if all_results and not aggressive:
+                break
+
+        if not all_results:
+            for img_version in image_versions[:3]:
+                try:
+                    text = pytesseract.image_to_string(img_version, config='--psm 6 --oem 3').strip()
+                    if text:
+                        all_results.append(text)
+                except Exception:
+                    continue
+
+        if all_results:
+            best_result = max(all_results, key=len)
+            return best_result
+
+        try:
+            return pytesseract.image_to_string(img).strip()
+        except Exception:
+            return ""
+
+    except Exception as e:
+        print(f"OCR error: {e}")
+        return ""
+
+def format_table(data: Dict) -> str:
+    """Format table data into a markdown string for display"""
+    try:
+        headers = [str(h).strip() for h in data.get('headers', []) if h]
+        raw_rows = data.get('rows', [])
+
+        rows = []
+        for row in raw_rows:
+            cleaned_row = [str(c).strip() if c else "" for c in row]
+            if any(cleaned_row):
+                while len(cleaned_row) < len(headers):
+                    cleaned_row.append("")
+                rows.append(cleaned_row[:len(headers)])
+
+        if not headers or not rows:
+            return "❌ No valid table data found"
+
+        markdown = "| " + " | ".join(headers) + " |\n"
+        markdown += "| " + " | ".join(["---"] * len(headers)) + " |\n"
+        for row in rows:
+            markdown += "| " + " | ".join(row) + " |\n"
+
+        return markdown + f"\n\n📊 {len(rows)} rows × {len(headers)} columns"
+
+    except Exception as e:
+        return f"❌ Table formatting error: {str(e)}"
+
+# ============================================================================
+# TABLE DETECTOR (CV-based fallback)
+# ============================================================================
+
+class TableDetector:
+    """Computer vision-based table detection as fallback"""
+
+    def __init__(self):
+        self.min_horizontal_lines = 2
+        self.min_vertical_lines = 2
+        self.min_line_length = 30
+        self.max_line_gap = 10
+        self.edge_threshold_low = 50
+        self.edge_threshold_high = 150
+
+    def looks_like_table(self, image: Image.Image) -> bool:
+        """Detect if image contains a table using computer vision"""
+        try:
+            img_array = np.array(image.convert('RGB'))
+            gray = cv2.cvtColor(img_array, cv2.COLOR_RGB2GRAY)
+            gray = cv2.GaussianBlur(gray, (3, 3), 0)
+
+            edges = cv2.Canny(
+                gray,
+                self.edge_threshold_low,
+                self.edge_threshold_high,
+                apertureSize=3
+            )
+
+            lines = cv2.HoughLinesP(
+                edges,
+                rho=1,
+                theta=np.pi/180,
+                threshold=50,
+                minLineLength=self.min_line_length,
+                maxLineGap=self.max_line_gap
+            )
+
+            if lines is None:
+                return False
+
+            horizontal_lines = 0
+            vertical_lines = 0
+
+            for line in lines:
+                x1, y1, x2, y2 = line[0]
+                if x2 - x1 != 0:
+                    angle = np.arctan((y2 - y1) / (x2 - x1)) * 180 / np.pi
+                else:
+                    angle = 90
+
+                if abs(angle) < 10 or abs(angle) > 170:
+                    horizontal_lines += 1
+                if 80 < abs(angle) < 100:
+                    vertical_lines += 1
+
+            has_table_structure = (
+                horizontal_lines >= self.min_horizontal_lines and
+                vertical_lines >= self.min_vertical_lines
+            )
+
+            if has_table_structure:
+                kernel_horizontal = cv2.getStructuringElement(cv2.MORPH_RECT, (40, 1))
+                kernel_vertical = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 40))
+
+                horizontal_detected = cv2.morphologyEx(edges, cv2.MORPH_OPEN, kernel_horizontal)
+                vertical_detected = cv2.morphologyEx(edges, cv2.MORPH_OPEN, kernel_vertical)
+
+                horizontal_pixels = cv2.countNonZero(horizontal_detected)
+                vertical_pixels = cv2.countNonZero(vertical_detected)
+
+                grid_strength = horizontal_pixels + vertical_pixels
+                image_area = image.size[0] * image.size[1]
+                grid_ratio = grid_strength / image_area
+
+                has_table_structure = has_table_structure and grid_ratio > 0.01
+
+            return has_table_structure
+
+        except Exception as e:
+            print(f"Table detection error: {e}")
+            return False
+
+# ============================================================================
+# VISUALIZATION - INTERACTIVE VERSION
+# ============================================================================
+
+def draw_bounding_boxes(image: Image.Image, regions: List[Dict], highlighted_region: int = None) -> Image.Image:
+    """Draw bounding boxes on image with optional highlighting"""
+    img_copy = image.copy()
+    draw = ImageDraw.Draw(img_copy, 'RGBA')
+
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 20)
+    except:
+        font = ImageFont.load_default()
+
+    colors = {
+        'table': '#FF6B6B',
+        'text': '#4ECDC4',
+        'default': '#95E1D3',
+        'highlight': '#FFD700'
+    }
+
+    w, h = image.size
+
+    for idx, region in enumerate(regions):
+        if 'box_2d' not in region:
+            continue
+
+        box = region['box_2d']
+        region_id = region.get('region_id', idx + 1)
+
+        try:
+            if not isinstance(box, list) or len(box) != 4:
+                continue
+
+            ymin = normalize_coord(int(box[0]), h)
+            xmin = normalize_coord(int(box[1]), w)
+            ymax = normalize_coord(int(box[2]), h)
+            xmax = normalize_coord(int(box[3]), w)
+
+        except (ValueError, TypeError) as e:
+            continue
+
+        is_highlighted = (highlighted_region == region_id)
+        is_table = region.get('is_table', False)
+        
+        if is_highlighted:
+            # Draw semi-transparent highlight
+            overlay = Image.new('RGBA', img_copy.size, (255, 215, 0, 0))
+            overlay_draw = ImageDraw.Draw(overlay)
+            overlay_draw.rectangle(
+                [(xmin, ymin), (xmax, ymax)],
+                fill=(255, 215, 0, 80)
+            )
+            img_copy = Image.alpha_composite(img_copy.convert('RGBA'), overlay).convert('RGB')
+            draw = ImageDraw.Draw(img_copy, 'RGBA')
+            color = colors['highlight']
+            width = 5
+        else:
+            color = colors['table'] if is_table else colors['text']
+            width = 3
+
+        draw.rectangle(
+            [(xmin, ymin), (xmax, ymax)],
+            outline=color,
+            width=width
+        )
+
+        label = f"#{region_id}"
+        if region.get('label'):
+            label += f" {region['label'][:20]}"
+
+        # Draw label background
+        text_bbox = draw.textbbox((xmin + 5, ymin + 5), label, font=font)
+        draw.rectangle(text_bbox, fill=(0, 0, 0, 180))
+        draw.text((xmin + 5, ymin + 5), label, fill=color, font=font)
+
+    return img_copy
+
+def create_interactive_html(regions: List[Dict], image_width: int, image_height: int) -> str:
+    """Create HTML with clickable region overlays"""
+    html = """
+    <style>
+        .region-card {
+            border: 2px solid #ddd;
+            border-radius: 8px;
+            padding: 15px;
+            margin: 10px 0;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            background: white;
+        }
+        .region-card:hover {
+            border-color: #FFD700;
+            box-shadow: 0 4px 8px rgba(255, 215, 0, 0.3);
+            transform: translateY(-2px);
+        }
+        .region-card.table {
+            border-left: 5px solid #FF6B6B;
+        }
+        .region-card.text {
+            border-left: 5px solid #4ECDC4;
+        }
+        .region-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 10px;
+        }
+        .region-id {
+            font-weight: bold;
+            font-size: 18px;
+            color: #333;
+        }
+        .region-type {
+            padding: 4px 12px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        .region-type.table {
+            background: #FF6B6B;
+            color: white;
+        }
+        .region-type.text {
+            background: #4ECDC4;
+            color: white;
+        }
+        .region-content {
+            margin-top: 10px;
+            padding: 10px;
+            background: #f9f9f9;
+            border-radius: 4px;
+            max-height: 300px;
+            overflow-y: auto;
+        }
+        .click-hint {
+            font-size: 12px;
+            color: #666;
+            font-style: italic;
+            margin-top: 8px;
+        }
+    </style>
+    """
+    
+    return html
+
+# ============================================================================
+# DOCUMENT PROCESSOR - INTERACTIVE EDITION
+# ============================================================================
+
+class DocumentProcessor:
+    def __init__(self, api_key: str, debug: bool = True):
+        """Initialize the document processor with Robotics-ER"""
+        self.client = genai.Client(api_key=api_key)
+        self.debug = debug
+        self.table_detector = TableDetector()
+        self.model_robotics = "gemini-robotics-er-1.5-preview"
+        self.model_vision = "gemini-2.0-flash-exp"
+        self.min_delay = 2.0
+        self.last_api_call = None
+
+        self.stats = {
+            'total_regions': 0,
+            'regions_processed': 0,
+            'tables_detected': 0,
+            'tables_extracted': 0,
+            'text_extracted': 0,
+            'empty_regions': 0,
+            'failed_extractions': 0
+        }
+
+        self.debug_logs = []
+
+    def debug_print(self, msg: str):
+        """Print debug message"""
+        if self.debug:
+            print(f"[DEBUG] {msg}")
+            self.debug_logs.append(msg)
+
+    def wait_for_rate_limit(self):
+        """Wait for rate limit if needed"""
+        if self.last_api_call:
+            elapsed = time.time() - self.last_api_call
+            if elapsed < self.min_delay:
+                wait = self.min_delay - elapsed
+                self.debug_print(f"⏳ Waiting {wait:.1f}s...")
+                time.sleep(wait)
+        self.last_api_call = time.time()
+
+    def detect_regions_with_robotics_er(self, image: Image.Image) -> List[Dict]:
+        """Detect all regions using Gemini Robotics-ER 1.5"""
+        try:
+            self.debug_print("🤖 Detecting regions with Gemini Robotics-ER 1.5...")
+
+            buf = io.BytesIO()
+            image.save(buf, format='PNG')
+            img_bytes = buf.getvalue()
+
+            prompt = """Return bounding boxes as a JSON array with labels. Detect EVERY SINGLE piece of content in this document.
+
+Return ONLY valid JSON in this exact format (no markdown, no code blocks):
+[{"box_2d": [ymin, xmin, ymax, xmax], "label": "descriptive label"}]
+
+The values in box_2d must only be integers (0-1000 scale)."""
+
+            def call():
+                return self.client.models.generate_content(
+                    model=self.model_robotics,
+                    contents=[
+                        types.Part.from_bytes(data=img_bytes, mime_type='image/png'),
+                        prompt
+                    ],
+                    config=types.GenerateContentConfig(
+                        temperature=0,
+                        thinking_config=types.ThinkingConfig(thinking_budget=10),
+                        max_output_tokens=16384
+                    )
+                )
+
+            response = safe_api_call(call, max_retries=3, wait_func=lambda: self.wait_for_rate_limit())
+
+            if not response or not hasattr(response, 'text'):
+                self.debug_print("❌ No response from Robotics-ER")
+                return []
+
+            text = response.text.strip().replace('```json', '').replace('```', '').strip()
+            start = text.find('[')
+            end = text.rfind(']') + 1
+
+            if start != -1 and end > start:
+                json_str = text[start:end]
+                detections = json.loads(json_str)
+                self.debug_print(f"✅ Detected {len(detections)} regions")
+                return detections
+            else:
+                self.debug_print("❌ Could not parse detection response")
+                return []
+
+        except Exception as e:
+            self.debug_print(f"❌ Detection error: {str(e)}")
+            return []
+
+    def extract_table_with_vision(self, img: Image.Image) -> Optional[Dict]:
+        """Extract table data using Gemini Vision"""
+        try:
+            buf = io.BytesIO()
+            img.save(buf, format='PNG')
+            img_bytes = buf.getvalue()
+
+            prompt = """Extract table data. Return ONLY JSON: {"headers": [...], "rows": [[...]]}"""
+
+            def call():
+                return self.client.models.generate_content(
+                    model=self.model_vision,
+                    contents=[
+                        types.Part.from_bytes(data=img_bytes, mime_type='image/png'),
+                        prompt
+                    ],
+                    config=types.GenerateContentConfig(temperature=0, max_output_tokens=8192)
+                )
+
+            response = safe_api_call(call, max_retries=2, wait_func=lambda: self.wait_for_rate_limit())
+
+            if response and hasattr(response, 'text'):
+                text = response.text.replace('```json', '').replace('```', '').strip()
+                start = text.find('{')
+                end = text.rfind('}') + 1
+                if start != -1 and end > start:
+                    data = json.loads(text[start:end])
+                    if data.get('headers') and data.get('rows'):
+                        return data
+            return None
+
+        except Exception as e:
+            self.debug_print(f"⚠️ Table extraction error: {str(e)}")
+            return None
+
+    def process_regions(self, image: Image.Image, detections: List[Dict]) -> List[Dict]:
+        """Process all detected regions"""
+        results = []
+        self.stats['total_regions'] = len(detections)
+        detections = sorted(detections, key=lambda d: (d['box_2d'][0], d['box_2d'][1]))
+
+        for i, detection in enumerate(detections):
+            region_result = {
+                'region_id': i + 1,
+                'box_2d': detection.get('box_2d', []),
+                'label': detection.get('label', f'Region {i+1}'),
+                'is_table': False,
+                'extracted_text': '',
+                'formatted_table': '',
+                'table_data': {},
+                'processing_status': 'pending'
+            }
+
+            try:
+                cropped = crop_box(image, region_result['box_2d'])
+                if not cropped or cropped.size[0] < 10 or cropped.size[1] < 10:
+                    region_result['extracted_text'] = '[Invalid/too small]'
+                    results.append(region_result)
+                    continue
+
+                label_lower = region_result['label'].lower()
+                is_table = 'table' in label_lower or self.table_detector.looks_like_table(cropped)
+
+                if is_table:
+                    self.stats['tables_detected'] += 1
+                    table_data = self.extract_table_with_vision(cropped)
+                    if table_data:
+                        region_result['table_data'] = table_data
+                        region_result['formatted_table'] = format_table(table_data)
+                        region_result['extracted_text'] = region_result['formatted_table']
+                        self.stats['tables_extracted'] += 1
+                    else:
+                        region_result['extracted_text'] = extract_text_with_ocr(cropped, aggressive=True)
+                    region_result['is_table'] = True
+                else:
+                    text = extract_text_with_ocr(cropped, aggressive=True)
+                    region_result['extracted_text'] = text if text else '[No text found]'
+                    if text:
+                        self.stats['text_extracted'] += 1
+
+                self.stats['regions_processed'] += 1
+
+            except Exception as e:
+                region_result['extracted_text'] = f'[Error: {str(e)}]'
+                self.stats['failed_extractions'] += 1
+
+            results.append(region_result)
+
+        return results
+
+    def process_document(self, file_path: str) -> Tuple:
+        """Process document and return results"""
+        try:
+            self.debug_logs = []
+            self.stats = {k: 0 for k in self.stats}
+
+            with open(file_path, 'rb') as f:
+                file_bytes = f.read()
+
+            if file_path.lower().endswith('.pdf'):
+                images = convert_from_bytes(file_bytes, dpi=200)
+                image = images[0]
+            else:
+                image = Image.open(io.BytesIO(file_bytes))
+
+            if image.mode != 'RGB':
+                image = image.convert('RGB')
+
+            detections = self.detect_regions_with_robotics_er(image)
+            if not detections:
+                return "❌ No regions detected", None, "\n".join(self.debug_logs), None, []
+
+            regions = self.process_regions(image, detections)
+            annotated_image = draw_bounding_boxes(image, regions)
+
+            return self.format_results(regions), annotated_image, "\n".join(self.debug_logs), image, regions
+
+        except Exception as e:
+            error_msg = f"❌ Error: {str(e)}\n\n{traceback.format_exc()}"
+            return error_msg, None, "\n".join(self.debug_logs), None, []
+
+    def format_results(self, regions: List[Dict]) -> str:
+        """Format extraction results"""
+        result = f"# 📄 Extraction Results\n\n"
+        result += f"**Statistics:** {self.stats['total_regions']} regions | "
+        result += f"{self.stats['tables_detected']} tables | {self.stats['text_extracted']} text\n\n---\n\n"
+
+        table_count = 0
+        for region in regions:
+            if region.get('is_table'):
+                table_count += 1
+                result += f"## 📊 Table {table_count} (Region #{region['region_id']})\n\n"
+                result += region.get('formatted_table', '') + "\n\n---\n\n"
+
+        text_count = 0
+        for region in regions:
+            if not region.get('is_table') and region.get('extracted_text') and '[' not in region['extracted_text']:
+                text_count += 1
+                result += f"## 📝 Text Region {text_count} (Region #{region['region_id']})\n\n"
+                result += f"```\n{region['extracted_text']}\n```\n\n---\n\n"
+
+        return result
+
+# ============================================================================
+# GRADIO INTERFACE - INTERACTIVE VERSION
+# ============================================================================
+
+def create_interface():
+    """Create interactive Gradio interface"""
+    
+    api_key = os.getenv("GEMINI_API_KEY")
+    
+    # State variables
+    current_image = gr.State(None)
+    current_regions = gr.State([])
+    processor_state = gr.State(None)
+
+    def process_file(file, api_key_input):
+        """Process uploaded file"""
+        if not api_key_input:
+            return "❌ Please provide API key", None, "", None, None, []
+        if file is None:
+            return "❌ Please upload a file", None, "", None, None, []
+
+        try:
+            processor = DocumentProcessor(api_key=api_key_input, debug=True)
+            result_text, annotated_img, debug_logs, orig_img, regions = processor.process_document(file.name)
+            return result_text, annotated_img, debug_logs, orig_img, processor, regions
+        except Exception as e:
+            return f"❌ Error: {str(e)}", None, "", None, None, []
+
+    def highlight_region(region_id, orig_img, regions):
+        """Highlight specific region on image"""
+        if orig_img is None or not regions:
+            return None
+        
+        region_id = int(region_id) if region_id else None
+        return draw_bounding_boxes(orig_img, regions, highlighted_region=region_id)
+
+    with gr.Blocks(title="Interactive Document Extractor", theme=gr.themes.Soft()) as demo:
+        gr.Markdown("# 🎯 Interactive Document Extractor")
+        gr.Markdown("**Click on region IDs to highlight them on the image!**")
+
+        with gr.Row():
+            with gr.Column(scale=1):
+                api_key_input = gr.Textbox(
+                    label="🔑 Gemini API Key",
+                    placeholder="Enter API key",
+                    type="password",
+                    value=api_key or ""
+                )
+                file_input = gr.File(
+                    label="📄 Upload Document",
+                    file_types=[".pdf", ".png", ".jpg", ".jpeg"]
+                )
+                process_btn = gr.Button("🚀 Extract Content", variant="primary", size="lg")
+                
+                region_selector = gr.Slider(
+                    label="🎯 Highlight Region (scroll to highlight)",
+                    minimum=0,
+                    maximum=100,
+                    step=1,
+                    value=0,
+                    interactive=True,
+                    visible=False
+                )
+
+            with gr.Column(scale=2):
+                image_output = gr.Image(label="🖼️ Document with Bounding Boxes", type="pil")
+                result_output = gr.Markdown(label="📄 Extracted Content")
+
+        with gr.Accordion("🐛 Debug Logs", open=False):
+            debug_output = gr.Textbox(label="Debug Information", lines=15)
+
+        gr.Markdown("""
+        ### 💡 How to Use:
+        1. **Upload** your document (PDF or image)
+        2. **Extract** - Click the button and wait
+        3. **Interact** - Use the slider to highlight different regions
+        4. **Verify** - Compare extractions with highlighted regions
+        
+        ### ✨ Interactive Features:
+        - 🎯 **Region Highlighting**: Slide to highlight each detected region
+        - 📊 **Visual Verification**: See exactly where each extraction came from
+        - 🔍 **Detailed Inspection**: Zoom in on specific regions
+        """)
+
+        # Event handlers
+        process_btn.click(
+            fn=process_file,
+            inputs=[file_input, api_key_input],
+            outputs=[result_output, image_output, debug_output, current_image, processor_state, current_regions]
+        ).then(
+            fn=lambda regions: gr.update(visible=True, maximum=len(regions) if regions else 0),
+            inputs=[current_regions],
+            outputs=[region_selector]
+        )
+
+        region_selector.change(
+            fn=highlight_region,
+            inputs=[region_selector, current_image, current_regions],
+            outputs=[image_output]
+        )
+
+    return demo
+
+# Launch the interface
+if __name__ == "__main__":
+    demo = create_interface()
+    demo.launch(share=True, debug=True)
+
+# ============================================================================
+# INSTALLATION COMMANDS FOR GOOGLE COLAB
+# ============================================================================
+"""
+🚀 GOOGLE COLAB SETUP INSTRUCTIONS
+==================================
+
+STEP 1: Install Dependencies
+!pip install -q gradio pillow pdf2image google-genai opencv-python-headless numpy pytesseract tabulate
+!apt-get install -y tesseract-ocr poppler-utils
+
+STEP 2: Set API Key
+import os
+os.environ['GEMINI_API_KEY'] = 'your-api-key-here'
+
+STEP 3: Run the script and use the interactive interface!
+
+==================================
+
+NEW INTERACTIVE FEATURES:
+✅ Region Highlighting - Use slider to highlight each detected region
+✅ Visual Verification - See where each extraction came from
+✅ Color-coded boxes - Tables (red) vs Text (cyan)
+✅ Hover effects - Visual feedback on interaction
+✅ Real-time updates - Instant highlighting as you slide
+
+USAGE TIPS:
+- After extraction, use the slider to navigate through regions
+- Region 0 = no highlight, Region 1-N = highlight specific region
+- Gold highlight indicates selected region
+- Compare extracted text with highlighted area for accuracy
+- Perfect for debugging and quality assurance
+
+EXAMPLE WORKFLOW:
+1. Upload document → Extract
+2. See "Region #3" in results
+3. Move slider to 3
+4. See Region #3 highlighted in gold on image
+5. Verify extraction matches highlighted area
+
+This makes it easy to:
+- Verify extraction accuracy
+- Debug misaligned regions
+- Understand detection results
+- Quality check your documents
+"""
